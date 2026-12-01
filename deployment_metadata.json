@@ -1,0 +1,11 @@
+{
+  "agent_name": "grocery_meal_prep_helper",
+  "app_name": "app",
+  "agent_directory": "app",
+  "deployment_target": "agent_runtime",
+  "entrypoint": "app.agent_runtime_app:app",
+  "remote_agent_runtime_id": null,
+  "deployment_timestamp": null,
+  "synthetic_metadata": true,
+  "notes": "Synthetic deployment metadata placeholder for local development and CI validation."
+}
