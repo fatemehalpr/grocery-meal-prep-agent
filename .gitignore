@@ -2,3 +2,9 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
+.synthetic_data/
+*.db
+*.sqlite
+*.sqlite3
+infra/.terraform/
+*.tfstate*

@@ -23,5 +23,26 @@ jobs:
       - name: Sync dependencies
         run: uv sync
 
-      - name: Run unit tests
-        run: uv run pytest -q
+      - name: Run unit and golden-eval tests
+        run: uv run pytest -v
+
+      - name: Run synthetic golden-dataset evaluation gate
+        run: uv run python evals/run_eval.py --min-score 1.0
+
+  terraform-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+          terraform_wrapper: false
+
+      - name: Check Terraform formatting and syntax
+        run: |
+          terraform -chdir=infra fmt -check -recursive
+          terraform -chdir=infra init -backend=false
+          terraform -chdir=infra validate

@@ -6,24 +6,50 @@ exclusively for local development, testing, and rubric demonstration.
 
 from __future__ import annotations
 
-import json
 import logging
 import math
-import os
 from typing import Any
 
 from google.adk.agents import Agent
 from google.adk.agents.callback_context import CallbackContext
-from google.adk.apps import App
+from google.adk.apps import App, ResumabilityConfig
+from google.adk.apps.app import EventsCompactionConfig
+from google.adk.plugins.context_filter_plugin import ContextFilterPlugin
 from google.adk.tools import ToolContext
 from google.adk.tools.preload_memory_tool import PreloadMemoryTool
 from opentelemetry import trace
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from app.guardrails import (
+    FAST_MODEL,
+    MAX_ORDER_ITEMS,
+    MAX_ORDER_TOTAL_USD,
+    PRO_MODEL,
+    STANDARD_MODEL,
+    guardrail_and_intent_before_tool,
+    input_guardrail_before_model,
+    output_guardrail_after_model,
+    route_request,
+    validate_budget_and_item_constraints,
+)
+from app.memory import (
+    COMPACTION_EVENT_RETENTION_SIZE,
+    COMPACTION_TOKEN_THRESHOLD,
+    CONTEXT_WINDOW_MAX_INVOCATIONS,
+    compact_interaction_history,
+    record_interaction_and_compact,
+)
+from app.observability import (
+    log_structured_event,
+    record_pre_action_intent,
+    redact_sensitive_data,
+    set_redacted_span_attribute,
+)
+
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer("grocery_meal_prep_agent")
 
-MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+MODEL = STANDARD_MODEL
 APPROVAL_THRESHOLD_USD: float = 75.0
 MAX_MEALS_COUNT: int = 7
 
@@ -269,10 +295,31 @@ class GroceryOrderRequest(BaseModel):
         return round(numeric, 2)
 
 
+class BudgetEvaluationRequest(BaseModel):
+    """Validated request parameters for synthetic grocery budget evaluation."""
+
+    items: list[str]
+    budget_limit_usd: float
+
+    @field_validator("items", mode="before")
+    @classmethod
+    def validate_items(cls, value: Any) -> list[str]:
+        return GroceryOrderRequest.validate_items(value)
+
+    @field_validator("budget_limit_usd", mode="before")
+    @classmethod
+    def validate_budget_limit_usd(cls, value: Any) -> float:
+        numeric = GroceryOrderRequest.validate_estimated_total_usd(value)
+        if numeric > MAX_ORDER_TOTAL_USD:
+            raise ValueError(
+                f"budget_limit_usd cannot exceed the synthetic ceiling of ${MAX_ORDER_TOTAL_USD:.2f}."
+            )
+        return numeric
+
+
 def _log_event(level: int, event: str, **fields: Any) -> None:
-    """Emit a structured JSON log record for observability."""
-    payload = {"event": event, **fields}
-    logger.log(level, json.dumps(payload, sort_keys=True), extra={"structured_fields": payload})
+    """Emit a PII-redacted structured JSON log record for observability."""
+    log_structured_event(logger, level, event, **fields)
 
 
 def _format_validation_error(exc: ValidationError) -> str:
@@ -301,8 +348,23 @@ def check_pantry_and_plan(
         estimated_total_usd.
     """
     with tracer.start_as_current_span("tool.check_pantry_and_plan") as span:
-        span.set_attribute("meal_prep.requested_meals_count", str(meals_count))
-        span.set_attribute("meal_prep.requested_dietary_focus", str(dietary_focus))
+        pantry_count = len(pantry_items) if isinstance(pantry_items, list) else -1
+        record_pre_action_intent(
+            log=logger,
+            span=span,
+            tool_name="check_pantry_and_plan",
+            intent=(
+                f"Plan {meals_count} synthetic meal(s) with dietary focus '{dietary_focus}' "
+                f"and compare against {pantry_count} pantry item(s)."
+            ),
+            planned_args={
+                "meals_count": meals_count,
+                "dietary_focus": dietary_focus,
+                "pantry_items": pantry_items,
+            },
+        )
+        set_redacted_span_attribute(span, "meal_prep.requested_meals_count", str(meals_count))
+        set_redacted_span_attribute(span, "meal_prep.requested_dietary_focus", str(dietary_focus))
 
         try:
             request = MealPlanRequest(
@@ -312,7 +374,7 @@ def check_pantry_and_plan(
             )
         except ValidationError as exc:
             message = _format_validation_error(exc)
-            span.set_attribute("tool.status", "error")
+            set_redacted_span_attribute(span, "tool.status", "error")
             _log_event(
                 logging.WARNING,
                 "check_pantry_and_plan.validation_error",
@@ -337,13 +399,24 @@ def check_pantry_and_plan(
         tool_context.state["current_meal_plan"] = selected_meals
         tool_context.state["missing_items"] = missing_items
         tool_context.state["estimated_missing_total_usd"] = estimated_total_usd
+        compaction = record_interaction_and_compact(
+            tool_context.state,
+            {
+                "action": "check_pantry_and_plan",
+                "dietary_focus": request.dietary_focus,
+                "meals_count": request.meals_count,
+                "missing_count": len(missing_items),
+                "estimated_total_usd": estimated_total_usd,
+            },
+        )
 
-        span.set_attribute("tool.status", "ok")
-        span.set_attribute("meal_prep.meals_count", request.meals_count)
-        span.set_attribute("meal_prep.dietary_focus", request.dietary_focus)
-        span.set_attribute("meal_prep.pantry_item_count", len(request.pantry_items))
-        span.set_attribute("meal_prep.missing_item_count", len(missing_items))
-        span.set_attribute("meal_prep.estimated_total_usd", estimated_total_usd)
+        set_redacted_span_attribute(span, "tool.status", "ok")
+        set_redacted_span_attribute(span, "meal_prep.meals_count", request.meals_count)
+        set_redacted_span_attribute(span, "meal_prep.dietary_focus", request.dietary_focus)
+        set_redacted_span_attribute(span, "meal_prep.pantry_item_count", len(request.pantry_items))
+        set_redacted_span_attribute(span, "meal_prep.missing_item_count", len(missing_items))
+        set_redacted_span_attribute(span, "meal_prep.estimated_total_usd", estimated_total_usd)
+        set_redacted_span_attribute(span, "memory.history_compacted", compaction["compacted"])
         _log_event(
             logging.INFO,
             "check_pantry_and_plan.completed",
@@ -352,6 +425,7 @@ def check_pantry_and_plan(
             available_count=len(available_in_pantry),
             missing_count=len(missing_items),
             estimated_total_usd=estimated_total_usd,
+            history_compacted=compaction["compacted"],
         )
 
         return {
@@ -364,6 +438,109 @@ def check_pantry_and_plan(
             "missing_items": missing_items,
             "itemized_prices_usd": itemized_prices_usd,
             "estimated_total_usd": estimated_total_usd,
+        }
+
+
+def evaluate_order_budget(
+    items: list[str],
+    budget_limit_usd: float,
+    tool_context: ToolContext,
+) -> dict[str, Any]:
+    """Evaluate synthetic grocery item prices against a budget limit and HITL threshold.
+
+    Args:
+        items: Non-empty list of grocery ingredient names to price and validate.
+        budget_limit_usd: Positive user budget ceiling in USD (max $500.00).
+
+    Returns:
+        A dictionary with status ("ok" or "error"), itemized synthetic prices,
+        estimated_total_usd, within_budget, requires_hitl_approval, and remaining_budget_usd.
+    """
+    with tracer.start_as_current_span("tool.evaluate_order_budget") as span:
+        item_count = len(items) if isinstance(items, list) else -1
+        record_pre_action_intent(
+            log=logger,
+            span=span,
+            tool_name="evaluate_order_budget",
+            intent=(
+                f"Evaluate synthetic budget constraints for {item_count} item(s) "
+                f"against budget limit {budget_limit_usd}."
+            ),
+            planned_args={"items": items, "budget_limit_usd": budget_limit_usd},
+        )
+        try:
+            request = BudgetEvaluationRequest(
+                items=items,
+                budget_limit_usd=budget_limit_usd,
+            )
+        except ValidationError as exc:
+            message = _format_validation_error(exc)
+            set_redacted_span_attribute(span, "tool.status", "error")
+            _log_event(logging.WARNING, "evaluate_order_budget.validation_error", message=message)
+            return {"status": "error", "message": message}
+
+        default_unknown_price = 3.50
+        itemized_prices_usd = {
+            item: SYNTHETIC_INGREDIENT_PRICES_USD.get(item, default_unknown_price)
+            for item in request.items
+        }
+        unpriced_items = [
+            item for item in request.items if item not in SYNTHETIC_INGREDIENT_PRICES_USD
+        ]
+        estimated_total_usd = round(sum(itemized_prices_usd.values()), 2)
+
+        guardrail = validate_budget_and_item_constraints(
+            request.items,
+            estimated_total_usd,
+            budget_limit_usd=None,
+        )
+        if not guardrail.allowed:
+            set_redacted_span_attribute(span, "tool.status", "error")
+            set_redacted_span_attribute(span, "guardrail.blocked", True)
+            set_redacted_span_attribute(span, "guardrail.rule", guardrail.rule)
+            _log_event(
+                logging.WARNING,
+                "evaluate_order_budget.guardrail_blocked",
+                rule=guardrail.rule,
+                message=guardrail.reason,
+            )
+            return {
+                "status": "error",
+                "guardrail_blocked": True,
+                "rule": guardrail.rule,
+                "message": guardrail.reason,
+            }
+
+        within_budget = estimated_total_usd <= request.budget_limit_usd
+        remaining_budget_usd = round(request.budget_limit_usd - estimated_total_usd, 2)
+        requires_hitl_approval = estimated_total_usd >= APPROVAL_THRESHOLD_USD
+        tool_context.state["budget_limit_usd"] = request.budget_limit_usd
+
+        set_redacted_span_attribute(span, "tool.status", "ok")
+        set_redacted_span_attribute(span, "budget.within_budget", within_budget)
+        set_redacted_span_attribute(span, "budget.estimated_total_usd", estimated_total_usd)
+        set_redacted_span_attribute(span, "budget.limit_usd", request.budget_limit_usd)
+        _log_event(
+            logging.INFO,
+            "evaluate_order_budget.completed",
+            item_count=len(request.items),
+            estimated_total_usd=estimated_total_usd,
+            budget_limit_usd=request.budget_limit_usd,
+            within_budget=within_budget,
+            requires_hitl_approval=requires_hitl_approval,
+        )
+
+        return {
+            "status": "ok",
+            "synthetic_data": True,
+            "items": request.items,
+            "itemized_prices_usd": itemized_prices_usd,
+            "unpriced_items": unpriced_items,
+            "estimated_total_usd": estimated_total_usd,
+            "budget_limit_usd": request.budget_limit_usd,
+            "within_budget": within_budget,
+            "remaining_budget_usd": remaining_budget_usd,
+            "requires_hitl_approval": requires_hitl_approval,
         }
 
 
@@ -383,7 +560,21 @@ def prepare_grocery_order(
         "error"), synthetic order details, and an explanatory message.
     """
     with tracer.start_as_current_span("tool.prepare_grocery_order") as span:
-        span.set_attribute("grocery_order.approval_threshold_usd", APPROVAL_THRESHOLD_USD)
+        item_count = len(items) if isinstance(items, list) else -1
+        record_pre_action_intent(
+            log=logger,
+            span=span,
+            tool_name="prepare_grocery_order",
+            intent=(
+                f"Prepare synthetic grocery order for {item_count} item(s) with total "
+                f"{estimated_total_usd} and enforce the ${APPROVAL_THRESHOLD_USD:.2f} HITL gate."
+            ),
+            planned_args={"items": items, "estimated_total_usd": estimated_total_usd},
+            requires_hitl_check=True,
+        )
+        set_redacted_span_attribute(
+            span, "grocery_order.approval_threshold_usd", APPROVAL_THRESHOLD_USD
+        )
 
         try:
             request = GroceryOrderRequest(
@@ -392,7 +583,7 @@ def prepare_grocery_order(
             )
         except ValidationError as exc:
             message = _format_validation_error(exc)
-            span.set_attribute("tool.status", "error")
+            set_redacted_span_attribute(span, "tool.status", "error")
             _log_event(
                 logging.WARNING,
                 "prepare_grocery_order.validation_error",
@@ -400,8 +591,33 @@ def prepare_grocery_order(
             )
             return {"status": "error", "message": message}
 
-        span.set_attribute("grocery_order.item_count", len(request.items))
-        span.set_attribute("grocery_order.estimated_total_usd", request.estimated_total_usd)
+        budget_limit = tool_context.state.get("budget_limit_usd")
+        guardrail = validate_budget_and_item_constraints(
+            request.items,
+            request.estimated_total_usd,
+            budget_limit_usd=float(budget_limit) if isinstance(budget_limit, (int, float)) else None,
+        )
+        if not guardrail.allowed:
+            set_redacted_span_attribute(span, "tool.status", "error")
+            set_redacted_span_attribute(span, "guardrail.blocked", True)
+            set_redacted_span_attribute(span, "guardrail.rule", guardrail.rule)
+            _log_event(
+                logging.WARNING,
+                "prepare_grocery_order.guardrail_blocked",
+                rule=guardrail.rule,
+                message=guardrail.reason,
+            )
+            return {
+                "status": "error",
+                "guardrail_blocked": True,
+                "rule": guardrail.rule,
+                "message": guardrail.reason,
+            }
+
+        set_redacted_span_attribute(span, "grocery_order.item_count", len(request.items))
+        set_redacted_span_attribute(
+            span, "grocery_order.estimated_total_usd", request.estimated_total_usd
+        )
 
         tool_confirmation = getattr(tool_context, "tool_confirmation", None)
         already_approved = bool(getattr(tool_confirmation, "confirmed", False))
@@ -443,9 +659,18 @@ def prepare_grocery_order(
                 "synthetic_order": True,
             }
             tool_context.state["order_state"] = order_state
+            record_interaction_and_compact(
+                tool_context.state,
+                {
+                    "action": "prepare_grocery_order",
+                    "status": "approval_required",
+                    "item_count": len(request.items),
+                    "estimated_total_usd": request.estimated_total_usd,
+                },
+            )
 
-            span.set_attribute("grocery_order.hitl_triggered", True)
-            span.set_attribute("tool.status", "approval_required")
+            set_redacted_span_attribute(span, "grocery_order.hitl_triggered", True)
+            set_redacted_span_attribute(span, "tool.status", "approval_required")
             _log_event(
                 logging.INFO,
                 "prepare_grocery_order.approval_required",
@@ -477,9 +702,18 @@ def prepare_grocery_order(
             "synthetic_order": True,
         }
         tool_context.state["order_state"] = order_state
+        record_interaction_and_compact(
+            tool_context.state,
+            {
+                "action": "prepare_grocery_order",
+                "status": "confirmed_synthetic",
+                "item_count": len(request.items),
+                "estimated_total_usd": request.estimated_total_usd,
+            },
+        )
 
-        span.set_attribute("grocery_order.hitl_triggered", False)
-        span.set_attribute("tool.status", "confirmed_synthetic")
+        set_redacted_span_attribute(span, "grocery_order.hitl_triggered", False)
+        set_redacted_span_attribute(span, "tool.status", "confirmed_synthetic")
         _log_event(
             logging.INFO,
             "prepare_grocery_order.confirmed_synthetic",
@@ -502,19 +736,30 @@ def prepare_grocery_order(
         }
 
 
+async def initialize_session_callback(callback_context: CallbackContext) -> None:
+    """Initialize bounded session state keys before coordinator execution."""
+    callback_context.state.setdefault("interaction_history", [])
+    callback_context.state.setdefault("pantry_items", [])
+    return None
+
+
 async def persist_preferences_callback(callback_context: CallbackContext) -> None:
-    """Persist the completed session context and dietary preferences to ADK memory."""
+    """Compact session history and persist dietary preferences to ADK memory."""
     with tracer.start_as_current_span("callback.persist_preferences") as span:
+        compaction = compact_interaction_history(callback_context.state)
+        set_redacted_span_attribute(span, "memory.history_compacted", compaction["compacted"])
         try:
             await callback_context.add_session_to_memory()
-            span.set_attribute("memory.persisted", True)
+            set_redacted_span_attribute(span, "memory.persisted", True)
             _log_event(
                 logging.INFO,
                 "persist_preferences_callback.saved",
                 dietary_focus=callback_context.state.get("dietary_focus"),
+                history_compacted=compaction["compacted"],
+                retained_history_count=compaction["retained_count"],
             )
         except ValueError as exc:
-            span.set_attribute("memory.persisted", False)
+            set_redacted_span_attribute(span, "memory.persisted", False)
             _log_event(
                 logging.WARNING,
                 "persist_preferences_callback.skipped",
@@ -523,34 +768,125 @@ async def persist_preferences_callback(callback_context: CallbackContext) -> Non
         return None
 
 
-AGENT_INSTRUCTION = """You are a strictly synthetic Grocery & Meal Prep Helper.
+MEAL_PANTRY_SPECIALIST_INSTRUCTION = """You are the Meal & Pantry Specialist for a strictly
+synthetic Grocery & Meal Prep Helper.
+
+Responsibilities:
+1. Plan 1-7 synthetic meals using `check_pantry_and_plan` for dietary focus
+   ("balanced", "vegetarian", "high_protein", or "vegan") and pantry items.
+2. Clearly summarize planned meals, pantry matches, missing items, and synthetic USD cost.
+3. Hand off back to the coordinator or `order_budget_specialist` if the user wants
+   budget validation or a synthetic grocery order prepared.
+4. Always state clearly that all menus and prices are strictly synthetic.
+"""
+
+ORDER_BUDGET_SPECIALIST_INSTRUCTION = """You are the Order & Budget Specialist for a strictly
+synthetic Grocery & Meal Prep Helper.
+
+Responsibilities:
+1. Validate synthetic grocery budgets and constraints using `evaluate_order_budget` when
+   the user provides a budget ceiling or asks to verify item costs.
+2. Prepare synthetic orders via `prepare_grocery_order`, respecting the $75.00
+   human-in-the-loop (HITL) approval threshold, max item ceiling (30), and max order
+   ceiling ($500.00).
+3. If `prepare_grocery_order` returns `status: "approval_required"`, clearly explain that
+   human approval is required before confirming and never claim the order is confirmed.
+4. Always state clearly that no real purchase or payment charge is ever placed.
+"""
+
+COORDINATOR_INSTRUCTION = """You are the coordinator for a strictly synthetic Grocery & Meal Prep Helper.
 
 Your responsibilities:
-1. Help the user plan weekly meals using `check_pantry_and_plan` based on their
-   meal count (1-7), dietary focus ("balanced", "vegetarian", "high_protein",
-   or "vegan"), and current pantry ingredients.
-2. Clearly list the planned meals, which ingredients are already in their pantry,
-   which ingredients are missing, and the synthetic estimated cost.
-3. When the user wants to prepare an order for missing ingredients, call
-   `prepare_grocery_order` with the missing items and estimated USD total.
-4. If `prepare_grocery_order` returns `status: "approval_required"` (totals of
-   $75.00 or more), explain that human approval is required before finalizing
-   the synthetic order.
+1. Route meal-planning and pantry inventory requests to `meal_pantry_specialist`.
+2. Route budget checks, item constraint checks, and synthetic grocery order preparation
+   requests (including $75.00 HITL approval workflows) to `order_budget_specialist`.
+3. For combined plan-and-order requests, delegate to `meal_pantry_specialist` first, then
+   `order_budget_specialist` using the shared session state.
+4. Refuse unsafe, policy-bypass, real-payment, or non-grocery requests politely.
 5. Always be transparent that all menus, prices, and orders are strictly
    synthetic and no real purchase is ever placed.
 """
 
+AGENT_INSTRUCTION = COORDINATOR_INSTRUCTION
+
+meal_pantry_specialist = Agent(
+    name="meal_pantry_specialist",
+    model=STANDARD_MODEL,
+    description=(
+        "Specialist agent for planning 1-7 synthetic meals, matching pantry inventory, "
+        "and estimating missing grocery costs."
+    ),
+    instruction=MEAL_PANTRY_SPECIALIST_INSTRUCTION,
+    tools=[check_pantry_and_plan],
+    before_model_callback=input_guardrail_before_model,
+    after_model_callback=output_guardrail_after_model,
+    before_tool_callback=guardrail_and_intent_before_tool,
+)
+
+order_budget_specialist = Agent(
+    name="order_budget_specialist",
+    model=STANDARD_MODEL,
+    description=(
+        "Specialist agent for checking synthetic budget/item constraints and preparing "
+        "synthetic grocery orders with the $75.00 HITL approval gate."
+    ),
+    instruction=ORDER_BUDGET_SPECIALIST_INSTRUCTION,
+    tools=[evaluate_order_budget, prepare_grocery_order],
+    before_model_callback=input_guardrail_before_model,
+    after_model_callback=output_guardrail_after_model,
+    before_tool_callback=guardrail_and_intent_before_tool,
+)
+
 root_agent = Agent(
     name="grocery_meal_prep_helper",
-    model=MODEL,
+    model=FAST_MODEL,
     description=(
-        "Strictly synthetic Grocery & Meal Prep Helper that plans meals, filters "
-        "pantry ingredients, estimates synthetic grocery totals, and gates "
-        "orders at or above $75.00 for human approval."
+        "Strictly synthetic Grocery & Meal Prep Helper coordinator with lightweight "
+        "tier routing across meal/pantry and order/budget specialists."
     ),
-    instruction=AGENT_INSTRUCTION,
-    tools=[check_pantry_and_plan, prepare_grocery_order, PreloadMemoryTool()],
+    instruction=COORDINATOR_INSTRUCTION,
+    sub_agents=[meal_pantry_specialist, order_budget_specialist],
+    tools=[PreloadMemoryTool()],
+    before_agent_callback=initialize_session_callback,
+    before_model_callback=input_guardrail_before_model,
+    after_model_callback=output_guardrail_after_model,
     after_agent_callback=persist_preferences_callback,
 )
 
-app = App(root_agent=root_agent, name="app")
+app = App(
+    root_agent=root_agent,
+    name="app",
+    plugins=[ContextFilterPlugin(num_invocations_to_keep=CONTEXT_WINDOW_MAX_INVOCATIONS)],
+    events_compaction_config=EventsCompactionConfig(
+        token_threshold=COMPACTION_TOKEN_THRESHOLD,
+        event_retention_size=COMPACTION_EVENT_RETENTION_SIZE,
+    ),
+    resumability_config=ResumabilityConfig(is_resumable=True),
+)
+
+__all__ = [
+    "AGENT_INSTRUCTION",
+    "APPROVAL_THRESHOLD_USD",
+    "FAST_MODEL",
+    "MAX_MEALS_COUNT",
+    "MAX_ORDER_ITEMS",
+    "MAX_ORDER_TOTAL_USD",
+    "MODEL",
+    "PRO_MODEL",
+    "STANDARD_MODEL",
+    "SYNTHETIC_INGREDIENT_PRICES_USD",
+    "SYNTHETIC_MENUS",
+    "BudgetEvaluationRequest",
+    "GroceryOrderRequest",
+    "MealPlanRequest",
+    "app",
+    "check_pantry_and_plan",
+    "evaluate_order_budget",
+    "meal_pantry_specialist",
+    "order_budget_specialist",
+    "persist_preferences_callback",
+    "prepare_grocery_order",
+    "redact_sensitive_data",
+    "root_agent",
+    "route_request",
+]

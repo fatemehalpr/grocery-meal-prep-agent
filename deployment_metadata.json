@@ -4,8 +4,10 @@
   "agent_directory": "app",
   "deployment_target": "agent_runtime",
   "entrypoint": "app.agent_runtime_app:app",
+  "iac_directory": "infra",
+  "eval_dataset": "evals/golden_dataset.json",
   "remote_agent_runtime_id": null,
   "deployment_timestamp": null,
   "synthetic_metadata": true,
-  "notes": "Synthetic deployment metadata placeholder for local development and CI validation."
+  "notes": "Synthetic multi-agent deployment metadata placeholder for local development, evals, and CI validation."
 }
